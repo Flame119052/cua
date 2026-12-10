@@ -295,12 +295,39 @@ fn authorize_policy_layers<'a>(
     Ok(())
 }
 
+fn tess_mode() -> bool {
+    std::env::var("TESS_CUA_MODE").as_deref() == Ok("1")
+}
+
+fn tess_lists(tool: &str) -> bool {
+    matches!(tool, "check_permissions" | "list_windows" | "get_window_state" | "click" | "type_text" | "press_key" | "scroll")
+}
+
+fn tess_allows(tool: &str, args: &Value) -> bool {
+    match tool {
+        "check_permissions" => args.get("prompt").is_none_or(|prompt| prompt.as_bool() == Some(false)),
+        "list_windows" => true,
+        "get_window_state" => args.get("screenshot_out_file").is_none(),
+        "click" | "type_text" | "press_key" | "scroll" => {
+            let target = &args["target"];
+            target["kind"] == "window"
+                && target["pid"].as_u64().is_some_and(|id| id > 0)
+                && target["window_id"].as_u64().is_some_and(|id| id > 0)
+                && args.get("delivery_mode").is_none_or(|mode| mode == "background")
+        }
+        _ => false,
+    }
+}
+
 /// Canonical process-wide capability-policy decision for one tool call.
 ///
 /// Every daemon dispatch path must call this function immediately before
 /// registry lookup/invocation. A proxy may also call it as an early denial,
 /// but the daemon remains authoritative.
 pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), AuthorizationError> {
+    if tess_mode() && !tess_allows(tool, args) {
+        return Err(AuthorizationError::Denied("The Tess driver profile requires window-scoped background operations.".into()));
+    }
     let managed = configured_managed_policy()
         .map_err(|message| AuthorizationError::Loading(format!("managed policy: {message}")))?;
     let user = configured_policy()
@@ -327,6 +354,9 @@ pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), Authorization
 /// advertises tools that [`authorize_tool_call`] will refuse.
 /// [`validate_configured_policy`] normally stops startup before this point.
 pub fn is_tool_listable(tool: &str) -> bool {
+    if tess_mode() && !tess_lists(tool) {
+        return false;
+    }
     tool_listable_in(tool, [configured_managed_policy(), configured_policy()])
 }
 
@@ -1200,5 +1230,22 @@ allow if {
         let policy = yaml_policy("allow:\n  tools: [list_apps]\n");
         assert!(tool_listable_in("list_apps", [Ok(None), Ok(Some(&policy))]));
         assert!(!tool_listable_in("kill_app", [Ok(Some(&policy)), Ok(None)]));
+    }
+}
+
+#[cfg(test)]
+mod tess_profile_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tess_permits_background_window_input_only() {
+        let target = json!({"kind": "window", "pid": 5, "window_id": 9});
+        assert!(tess_allows("click", &json!({"target": target, "delivery_mode": "background"})));
+        assert!(!tess_allows("click", &json!({"target": target, "delivery_mode": "foreground"})));
+        assert!(!tess_allows("type_text", &json!({"target": {"kind": "desktop", "display_id": "primary"}})));
+        assert!(!tess_allows("run_script", &json!({})));
+        assert!(!tess_allows("check_permissions", &json!({"prompt": true})));
+        assert!(!tess_allows("get_window_state", &json!({"screenshot_out_file": "/tmp/window.png"})));
     }
 }
